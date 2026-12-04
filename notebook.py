@@ -368,6 +368,70 @@ display(pd.DataFrame(check))
 
 # COMMAND ----------
 
+# DBTITLE 1,Chosen candidate, exports and check table
+# 4. The decision and the exports.
+# Decision (write your own reason in SUBMISSION.md): CHOSEN_RUN and LIST_PER_100 set the list.
+# LIST_PER_100 = 4 is the full capacity (rule 7); a smaller value gives a stricter, shorter list.
+CHOSEN_RUN = "logistic_regression"
+LIST_PER_100 = 4
+assert CHOSEN_RUN in run_ids and 1 <= LIST_PER_100 <= CAPACITY_PER_100
+if LIST_PER_100 != CAPACITY_PER_100:
+    raise NotImplementedError("A stricter list needs the runs re-logged at that cutoff before export.")
+
+# outputs/holdout_predictions.csv: every eligible 2023 return, per candidate, the flags each run logged.
+holdout_rows = []
+for run_name, scores in holdout_scores.items():
+    flags, _, _ = capacity_flags(scores, X_holdout.index)
+    holdout_rows.append(pd.DataFrame({"run_id": run_ids[run_name], "return_id": X_holdout.index,
+                                      "change_score": scores, "selected": flags,
+                                      "actual_change": y_holdout.astype(int)}))
+holdout_predictions = pd.concat(holdout_rows, ignore_index=True)
+holdout_predictions.to_csv(OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+
+# outputs/new_returns_list.csv: the 500 new returns scored by the chosen candidate, in score order with the tie rule.
+new_scores = scores_2024[CHOSEN_RUN]
+new_flags, new_cap, new_cutoff = capacity_flags(new_scores, X_2024.index)
+new_list = pd.DataFrame({"return_id": X_2024.index, "change_score": new_scores, "selected": new_flags})
+order = np.lexsort((new_list["return_id"].to_numpy(), -new_list["change_score"].to_numpy()))
+new_list = new_list.iloc[order].reset_index(drop=True)
+new_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+
+# Check table for the report, counted from the exported predictions (read back from disk).
+hp = pd.read_csv(OUTPUTS / "holdout_predictions.csv", dtype={"return_id": str})
+nl = pd.read_csv(OUTPUTS / "new_returns_list.csv", dtype={"return_id": str})
+name_of = {v: k for k, v in run_ids.items()}
+check_rows = [
+    {"check": "baseline: learn majority class", "tax_years": "2020-2022", "batch_size": len(train)},
+    {"check": "baseline: measure accuracy", "tax_years": "2023", "batch_size": len(holdout),
+     "note": f"accuracy {baseline_accuracy:.4f}"},
+]
+for label, frame in [(f"2023 {name_of[r]}", hp[hp.run_id == r]) for r in run_ids.values()] + [(f"2024 {CHOSEN_RUN}", nl)]:
+    s = frame["change_score"].to_numpy()
+    cap = len(s) * CAPACITY_PER_100 // 100
+    cut = np.sort(s)[::-1][cap - 1]
+    check_rows.append({"check": label, "tax_years": label[:4], "batch_size": len(s), "capacity": cap,
+                       "capacity_cutoff_score": cut, "strictly_above": int((s > cut).sum()),
+                       "equal_to_cutoff": int((s == cut).sum()), "flagged": int(frame["selected"].sum())})
+check_table = pd.DataFrame(check_rows)
+display(check_table)
+
+# Agreement checks: exports vs. logged metrics, capacity, row counts.
+for run_name, rid in run_ids.items():
+    f = hp[hp.run_id == rid]
+    logged = mlflow.get_run(rid).data.metrics
+    tp = int(((f.selected == 1) & (f.actual_change == 1)).sum()); fp = int(((f.selected == 1) & (f.actual_change == 0)).sum())
+    fn = int(((f.selected == 0) & (f.actual_change == 1)).sum()); tn = int(((f.selected == 0) & (f.actual_change == 0)).sum())
+    assert (tp, fp, fn, tn) == tuple(int(logged[m]) for m in ["tp", "fp", "fn", "tn"]), run_name
+    assert np.isclose(tp / (tp + fp), logged["precision"]) and np.isclose(tp / (tp + fn), logged["recall"])
+    assert len(f) == len(holdout) and f.return_id.is_unique and f.selected.sum() == len(holdout) * 4 // 100
+assert len(nl) == 500 and nl.return_id.is_unique and nl.selected.sum() == new_cap == 20
+assert nl.selected.iloc[:new_cap].all() and not nl.selected.iloc[new_cap:].any()
+print(f"Chosen: {CHOSEN_RUN} (run {run_ids[CHOSEN_RUN]}); 2024 list = {int(nl.selected.sum())} of {len(nl)} "
+      f"returns, capacity cutoff {new_cutoff:.6f}. Ties at the cut: lower return_id first.")
+display(nl.head(new_cap))
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 5. Make the list defensible
 # MAGIC See CHALLENGE.md, outcome 5, and rules 3 and 8.
@@ -442,7 +506,29 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Top return pushes and group A/B selection rates
+# 5. Make the list defensible.
+# (a) What moved the score of the return at the top of the 2024 list.
+chosen_model = fitted[CHOSEN_RUN]
+top_return_id = nl.loc[0, "return_id"]
+assert nl.loc[0, "selected"] == 1
+print(f"Top 2024 return: {top_return_id}, change_score {nl.loc[0, 'change_score']:.4f}")
+top_pushes = pushes(chosen_model, X_train, X_2024.loc[[top_return_id], X_train.columns])
+display(top_pushes)
+print("Training averages for comparison:")
+display(X_train.mean().round(3).to_frame("train_mean").T)
+
+# (b) Share of each group's eligible 2023 returns the chosen candidate's final flags take.
+# synthetic_group is used here only, never as a feature (rule 3).
+chosen_flags = hp[hp.run_id == run_ids[CHOSEN_RUN]].set_index("return_id")["selected"]
+groups = holdout.set_index("return_id")[["synthetic_group"]].join(chosen_flags)
+assert len(groups) == len(holdout) and groups["selected"].notna().all()
+group_rates = (groups.groupby("synthetic_group")["selected"].agg(selected="sum", eligible="count")
+               .assign(rate_pct=lambda d: (100 * d.selected / d.eligible).round(2)).reset_index())
+display(group_rates)
+gap_pp = group_rates["rate_pct"].max() - group_rates["rate_pct"].min()
+print(f"Gap: {gap_pp:.2f} percentage points (higher rate minus lower). "
+      "The comparison alone cannot say what caused a difference.")
 
 # COMMAND ----------
 
@@ -457,4 +543,29 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Final export checks and versions
+# 6. Final checks on the three exports, and the versions for "Files and limits".
+import platform
+import shap
+
+runs_back = pd.read_csv(OUTPUTS / "runs.csv")
+hp_back = pd.read_csv(OUTPUTS / "holdout_predictions.csv", dtype={"return_id": str})
+nl_back = pd.read_csv(OUTPUTS / "new_returns_list.csv", dtype={"return_id": str})
+assert list(hp_back.columns) == ["run_id", "return_id", "change_score", "selected", "actual_change"]
+assert list(nl_back.columns) == ["return_id", "change_score", "selected"]
+assert set(hp_back.run_id) == set(runs_back.run_id) == set(run_ids.values())
+assert hp_back.groupby("run_id").size().eq(len(holdout)).all()
+assert set(hp_back.selected) <= {0, 1} and set(hp_back.actual_change) <= {0, 1} and set(nl_back.selected) <= {0, 1}
+assert set(nl_back.return_id) == set(new.return_id)
+# No user name or notebook path in any export.
+for path in ["runs.csv", "holdout_predictions.csv", "new_returns_list.csv"]:
+    text = (OUTPUTS / path).read_text()
+    assert workspace_user not in text and "/Users/" not in text and "/Workspace" not in text, path
+
+display(pd.DataFrame([{
+    "chosen_run": CHOSEN_RUN, "chosen_run_id": run_ids[CHOSEN_RUN],
+    "closed_returns_version": CLOSED_VERSION, "new_returns_version": NEW_VERSION,
+    "python": platform.python_version(), "scikit_learn": sklearn.__version__, "mlflow": mlflow.__version__,
+    "shap": shap.__version__, "numpy": np.__version__, "pandas": pd.__version__,
+    "seed": SEED, "tie_rule": "higher score first, then lower return_id"}]).T.rename(columns={0: "value"}))
+print("All export checks passed.")
